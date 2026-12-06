@@ -150,6 +150,11 @@ Refer to the video above for step-by-step instructions and integration examples 
 
 
 
+
+### Companion MCP Threat and Vulnerability Feeds
+
+- [CISA KEV and NVD CVE Vulnerability MCP](https://www.mcpstamp.com/free-servers/cisa-kev-nvd-cve-vulnerability-mcp/) - Free MCP server for querying CISA Known Exploited Vulnerabilities and NVD CVE records.
+
 ### Install Security Tools
 
 **Core Tools (Essential):**
