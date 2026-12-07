@@ -23,6 +23,8 @@ import json
 import logging
 import os
 import subprocess
+import shlex
+import tempfile
 import sys
 import traceback
 import threading
@@ -9071,7 +9073,7 @@ def health_check():
     ]
 
     exploitation_tools = [
-        "metasploit", "exploit-db", "searchsploit"
+        "msfconsole", "msfvenom", "exploit-db", "searchsploit"
     ]
 
     api_tools = [
@@ -9127,7 +9129,7 @@ def health_check():
         "tools_status": tools_status,
         "all_essential_tools_available": all_essential_tools_available,
         "total_tools_available": sum(1 for tool, available in tools_status.items() if available),
-        "total_tools_count": len(all_tools),
+        "total_tools_count": len(tools_status),
         "category_stats": category_stats,
         "cache_stats": cache.get_stats(),
         "telemetry": telemetry.get_stats(),
@@ -11046,49 +11048,81 @@ def sqlmap():
             "error": f"Server error: {str(e)}"
         }), 500
 
+def _metasploit_binary(name):
+    """Resolve an approved Metasploit binary from PATH or its install directory."""
+    if name not in {"msfconsole", "msfvenom"}:
+        raise ValueError(f"Unsupported Metasploit binary: {name}")
+
+    binary = shutil.which(name)
+    if binary:
+        return binary
+
+    official_binary = os.path.join("/opt/metasploit-framework/bin", name)
+    if os.path.isfile(official_binary) and os.access(official_binary, os.X_OK):
+        return official_binary
+
+    raise FileNotFoundError(
+        f"{name} was not found. Install Metasploit first with /home/rob/msfinstall."
+    )
+
+
+def _single_line(value, field):
+    """Reject resource-script values that could inject additional commands."""
+    text = str(value)
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"{field} must be a single line")
+    return text
+
+
 @app.route("/api/tools/metasploit", methods=["POST"])
 def metasploit():
-    """Execute metasploit module with enhanced logging"""
+    """Execute a Metasploit module with enhanced logging."""
+    resource_file = None
     try:
-        params = request.json
+        params = request.get_json(silent=True) or {}
         module = params.get("module", "")
         options = params.get("options", {})
 
         if not module:
             logger.warning("🚀 Metasploit called without module parameter")
-            return jsonify({
-                "error": "Module parameter is required"
-            }), 400
+            return jsonify({"error": "Module parameter is required"}), 400
+        if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+", module):
+            return jsonify({"error": "Module contains invalid characters"}), 400
+        if not isinstance(options, dict):
+            return jsonify({"error": "Options must be an object"}), 400
 
-        # Create an MSF resource script
-        resource_content = f"use {module}\n"
+        resource_lines = [f"use {module}"]
         for key, value in options.items():
-            resource_content += f"set {key} {value}\n"
-        resource_content += "exploit\n"
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", key):
+                return jsonify({"error": f"Invalid option name: {key}"}), 400
+            try:
+                resource_lines.append(f"set {key} {_single_line(value, key)}")
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
+        resource_lines.append("exploit")
 
-        # Save resource script to a temporary file
-        resource_file = "/tmp/mcp_msf_resource.rc"
-        with open(resource_file, "w") as f:
-            f.write(resource_content)
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="hexstrike_msf_", suffix=".rc", delete=False
+        ) as resource:
+            resource.write("\n".join(resource_lines) + "\n")
+            resource_file = resource.name
 
-        command = f"msfconsole -q -r {resource_file}"
+        msfconsole_binary = _metasploit_binary("msfconsole")
+        command = f"{shlex.quote(msfconsole_binary)} -q -r {shlex.quote(resource_file)}"
 
         logger.info(f"🚀 Starting Metasploit module: {module}")
         result = execute_command(command)
-
-        # Clean up the temporary file
-        try:
-            os.remove(resource_file)
-        except Exception as e:
-            logger.warning(f"Error removing temporary resource file: {str(e)}")
-
         logger.info(f"📊 Metasploit module completed: {module}")
         return jsonify(result)
     except Exception as e:
         logger.error(f"💥 Error in metasploit endpoint: {str(e)}")
-        return jsonify({
-            "error": f"Server error: {str(e)}"
-        }), 500
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+    finally:
+        if resource_file:
+            try:
+                os.remove(resource_file)
+            except OSError as exc:
+                logger.warning(f"Error removing temporary resource file: {exc}")
 
 @app.route("/api/tools/hydra", methods=["POST"])
 def hydra():
@@ -11926,22 +11960,26 @@ def msfvenom():
                 "error": "Payload parameter is required"
             }), 400
 
-        command = f"msfvenom -p {payload}"
+        msfvenom_binary = _metasploit_binary("msfvenom")
+        command = f"{shlex.quote(msfvenom_binary)} -p {shlex.quote(str(payload))}"
 
         if format_type:
-            command += f" -f {format_type}"
+            command += f" -f {shlex.quote(str(format_type))}"
 
         if output_file:
-            command += f" -o {output_file}"
+            command += f" -o {shlex.quote(str(output_file))}"
 
         if encoder:
-            command += f" -e {encoder}"
+            command += f" -e {shlex.quote(str(encoder))}"
 
         if iterations:
-            command += f" -i {iterations}"
+            command += f" -i {shlex.quote(str(iterations))}"
 
         if additional_args:
-            command += f" {additional_args}"
+            try:
+                command += f" {shlex.join(shlex.split(str(additional_args)))}"
+            except ValueError as exc:
+                return jsonify({"error": f"Invalid additional arguments: {exc}"}), 400
 
         logger.info(f"🚀 Starting MSFVenom payload generation: {payload}")
         result = execute_command(command)
@@ -17286,4 +17324,4 @@ if __name__ == "__main__":
         if line.strip():
             logger.info(line)
 
-    app.run(host="0.0.0.0", port=API_PORT, debug=DEBUG_MODE)
+    app.run(host=API_HOST, port=API_PORT, debug=DEBUG_MODE)
