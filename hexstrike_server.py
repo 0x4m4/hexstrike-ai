@@ -2791,6 +2791,20 @@ class CTFChallenge:
     files: List[str] = field(default_factory=list)
     url: str = ""
     hints: List[str] = field(default_factory=list)
+    target: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "category": self.category,
+            "description": self.description,
+            "points": self.points,
+            "difficulty": self.difficulty,
+            "files": self.files,
+            "url": self.url,
+            "hints": self.hints,
+            "target": self.target,
+        }
 
 class CTFWorkflowManager:
     """Specialized workflow manager for CTF competitions"""
@@ -4136,8 +4150,8 @@ class CTFTeamCoordinator:
 
         # Create priority queue
         all_assignments = []
-        for member, challenges in assignments.items():
-            for challenge_info in challenges:
+        for member, assigned in assignments.items():
+            for challenge_info in assigned:
                 all_assignments.append({
                     "member": member,
                     "challenge": challenge_info["challenge"].name,
