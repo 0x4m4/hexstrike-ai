@@ -13313,6 +13313,12 @@ class HTTPTestingFramework:
             if headers:
                 send_headers.update(headers)
 
+            # Re-check scope on the final URL right before it reaches the transport,
+            # so a URL that bypassed the rewrite helper is still refused.
+            if not self._in_scope(url):
+                logger.warning(f"{ModernVisualEngine.format_tool_status('HTTP-Framework', 'SKIPPED', f'Out of scope: {url}')}" )
+                return {'success': False, 'error': f'Out of scope: {url}', 'url': url}
+
             if method.upper() == 'GET':
                 response = self.session.get(url, params=data, headers=send_headers, timeout=30)
             elif method.upper() == 'POST':
@@ -13370,20 +13376,42 @@ class HTTPTestingFramework:
     def set_scope(self, host: str, include_subdomains: bool = True):
         self.scope = {'host': host, 'include_subdomains': include_subdomains}
 
+    @staticmethod
+    def _parse_target(url: str) -> Optional[urllib.parse.SplitResult]:
+        """Parse a URL the same way the transport will see it, or return None.
+
+        urlsplit raises on netlocs that are invalid under NFKC normalization,
+        while requests/urllib3 happily send to the host after the userinfo, so an
+        unparsable URL must never be treated as authorized.  A plain
+        host[:port] netloc is required: userinfo is rejected because it lets the
+        visible host differ from the host that actually receives the request.
+        """
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            if not parsed.netloc or parsed.hostname is None:
+                return None
+            if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+                return None
+            return parsed
+        except Exception:
+            return None
+
     def _in_scope(self, url: str) -> bool:
         if not self.scope:
             return True
-        try:
-            from urllib.parse import urlparse
-            h = urlparse(url).hostname or ''
-            target = self.scope.get('host','')
-            if not h or not target:
-                return True
-            if h == target:
-                return True
-            if self.scope.get('include_subdomains') and h.endswith('.'+target):
-                return True
-        except Exception:
+        target = (self.scope.get('host') or '').strip().lower()
+        if not target:
+            # A scope was requested but carries no host: fail closed.
+            return False
+        parsed = self._parse_target(url)
+        if parsed is None:
+            return False
+        h = (parsed.hostname or '').lower()
+        if not h:
+            return False
+        if h == target:
+            return True
+        if self.scope.get('include_subdomains') and h.endswith('.' + target):
             return True
         return False
 
