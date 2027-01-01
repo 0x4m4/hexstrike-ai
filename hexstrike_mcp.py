@@ -27,6 +27,19 @@ import time
 from datetime import datetime
 
 from mcp.server.fastmcp import FastMCP
+from hexstrike_security_guards import (
+    canonicalize_endpoint,
+    is_insecure_remote_url,
+    redact_mapping,
+    sanitize_log_text,
+    validate_api_request,
+    validate_execute_command,
+    validate_file_delete,
+    validate_file_write,
+    validate_netexec_args,
+    validate_python_execution,
+    validate_python_package_install,
+)
 
 class HexStrikeColors:
     """Enhanced color palette matching the server's ModernVisualEngine.COLORS"""
@@ -158,34 +171,36 @@ class HexStrikeClient:
         self.server_url = server_url.rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
+        if is_insecure_remote_url(self.server_url):
+            logger.warning("Insecure plaintext HTTP server URL for non-loopback host; use HTTPS to protect credentials.")
 
         # Try to connect to server with retries
         connected = False
         for i in range(MAX_RETRIES):
             try:
-                logger.info(f"🔗 Attempting to connect to HexStrike AI API at {server_url} (attempt {i+1}/{MAX_RETRIES})")
+                logger.info(f"🔗 Attempting to connect to HexStrike AI API at {sanitize_log_text(server_url)} (attempt {i+1}/{MAX_RETRIES})")
                 # First try a direct connection test before using the health endpoint
                 try:
                     test_response = self.session.get(f"{self.server_url}/health", timeout=5)
                     test_response.raise_for_status()
                     health_check = test_response.json()
                     connected = True
-                    logger.info(f"🎯 Successfully connected to HexStrike AI API Server at {server_url}")
+                    logger.info(f"🎯 Successfully connected to HexStrike AI API Server at {sanitize_log_text(server_url)}")
                     logger.info(f"🏥 Server health status: {health_check.get('status', 'unknown')}")
                     logger.info(f"📊 Server version: {health_check.get('version', 'unknown')}")
                     break
                 except requests.exceptions.ConnectionError:
-                    logger.warning(f"🔌 Connection refused to {server_url}. Make sure the HexStrike AI server is running.")
+                    logger.warning(f"🔌 Connection refused to {sanitize_log_text(server_url)}. Make sure the HexStrike AI server is running.")
                     time.sleep(2)  # Wait before retrying
                 except Exception as e:
-                    logger.warning(f"⚠️  Connection test failed: {str(e)}")
+                    logger.warning(f"⚠️  Connection test failed: {sanitize_log_text(e)}")
                     time.sleep(2)  # Wait before retrying
             except Exception as e:
-                logger.warning(f"❌ Connection attempt {i+1} failed: {str(e)}")
+                logger.warning(f"❌ Connection attempt {i+1} failed: {sanitize_log_text(e)}")
                 time.sleep(2)  # Wait before retrying
 
         if not connected:
-            error_msg = f"Failed to establish connection to HexStrike AI API Server at {server_url} after {MAX_RETRIES} attempts"
+            error_msg = f"Failed to establish connection to HexStrike AI API Server at {sanitize_log_text(server_url)} after {MAX_RETRIES} attempts"
             logger.error(error_msg)
             # We'll continue anyway to allow the MCP server to start, but tools will likely fail
 
@@ -203,19 +218,29 @@ class HexStrikeClient:
         if params is None:
             params = {}
 
-        url = f"{self.server_url}/{endpoint}"
+        ok_ep, err_ep, canonical_ep = canonicalize_endpoint(endpoint)
+        if not ok_ep:
+            logger.warning(f"Blocked GET {sanitize_log_text(endpoint)}: {err_ep}")
+            return {"success": False, "error": err_ep, "blocked": True}
+
+        ok, err, safe_params = validate_api_request(canonical_ep, params)
+        if not ok:
+            logger.warning(f"Blocked GET {sanitize_log_text(canonical_ep)}: {err}")
+            return {"success": False, "error": err, "blocked": True}
+
+        url = f"{self.server_url}/{canonical_ep}"
 
         try:
-            logger.debug(f"📡 GET {url} with params: {params}")
-            response = self.session.get(url, params=params, timeout=self.timeout)
+            logger.debug(f"📡 GET {sanitize_log_text(url)} with params: {redact_mapping(safe_params)}")
+            response = self.session.get(url, params=safe_params, timeout=self.timeout)
             response.raise_for_status()
             return response.json()
         except requests.exceptions.RequestException as e:
-            logger.error(f"🚫 Request failed: {str(e)}")
-            return {"error": f"Request failed: {str(e)}", "success": False}
+            logger.error(f"🚫 Request failed: {sanitize_log_text(e)}")
+            return {"error": "Backend API request failed", "success": False}
         except Exception as e:
-            logger.error(f"💥 Unexpected error: {str(e)}")
-            return {"error": f"Unexpected error: {str(e)}", "success": False}
+            logger.error(f"💥 Unexpected error: {sanitize_log_text(e)}")
+            return {"error": "Unexpected client error", "success": False}
 
     def safe_post(self, endpoint: str, json_data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -228,19 +253,29 @@ class HexStrikeClient:
         Returns:
             Response data as dictionary
         """
-        url = f"{self.server_url}/{endpoint}"
+        ok_ep, err_ep, canonical_ep = canonicalize_endpoint(endpoint)
+        if not ok_ep:
+            logger.warning(f"Blocked POST {sanitize_log_text(endpoint)}: {err_ep}")
+            return {"success": False, "error": err_ep, "blocked": True}
+
+        ok, err, safe_data = validate_api_request(canonical_ep, json_data)
+        if not ok:
+            logger.warning(f"Blocked POST {sanitize_log_text(canonical_ep)}: {err}")
+            return {"success": False, "error": err, "blocked": True}
+
+        url = f"{self.server_url}/{canonical_ep}"
 
         try:
-            logger.debug(f"📡 POST {url} with data: {json_data}")
-            response = self.session.post(url, json=json_data, timeout=self.timeout)
+            logger.debug(f"📡 POST {sanitize_log_text(url)} with data: {redact_mapping(safe_data)}")
+            response = self.session.post(url, json=safe_data, timeout=self.timeout)
             response.raise_for_status()
             return response.json()
         except requests.exceptions.RequestException as e:
-            logger.error(f"🚫 Request failed: {str(e)}")
-            return {"error": f"Request failed: {str(e)}", "success": False}
+            logger.error(f"🚫 Request failed: {sanitize_log_text(e)}")
+            return {"error": "Backend API request failed", "success": False}
         except Exception as e:
-            logger.error(f"💥 Unexpected error: {str(e)}")
-            return {"error": f"Unexpected error: {str(e)}", "success": False}
+            logger.error(f"💥 Unexpected error: {sanitize_log_text(e)}")
+            return {"error": "Unexpected client error", "success": False}
 
     def execute_command(self, command: str, use_cache: bool = True) -> Dict[str, Any]:
         """
@@ -826,17 +861,21 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             File creation results
         """
+        ok, err, norm_name = validate_file_write(filename, content=content, flag_val=binary)
+        if not ok:
+            logger.warning(f"Blocked create_file call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
-            "filename": filename,
+            "filename": norm_name,
             "content": content,
             "binary": binary
         }
-        logger.info(f"📄 Creating file: {filename}")
+        logger.info(f"📄 Creating file: {sanitize_log_text(norm_name)}")
         result = hexstrike_client.safe_post("api/files/create", data)
         if result.get("success"):
-            logger.info(f"✅ File created successfully: {filename}")
+            logger.info(f"✅ File created successfully: {sanitize_log_text(norm_name)}")
         else:
-            logger.error(f"❌ Failed to create file: {filename}")
+            logger.error(f"❌ Failed to create file: {sanitize_log_text(norm_name)}")
         return result
 
     @mcp.tool()
@@ -852,39 +891,52 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             File modification results
         """
+        ok, err, norm_name = validate_file_write(filename, content=content, flag_val=append)
+        if not ok:
+            logger.warning(f"Blocked modify_file call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
-            "filename": filename,
+            "filename": norm_name,
             "content": content,
             "append": append
         }
-        logger.info(f"✏️  Modifying file: {filename}")
+        logger.info(f"✏️  Modifying file: {sanitize_log_text(norm_name)}")
         result = hexstrike_client.safe_post("api/files/modify", data)
         if result.get("success"):
-            logger.info(f"✅ File modified successfully: {filename}")
+            logger.info(f"✅ File modified successfully: {sanitize_log_text(norm_name)}")
         else:
-            logger.error(f"❌ Failed to modify file: {filename}")
+            logger.error(f"❌ Failed to modify file: {sanitize_log_text(norm_name)}")
         return result
 
     @mcp.tool()
-    def delete_file(filename: str) -> Dict[str, Any]:
+    def delete_file(filename: str, confirm: bool = False) -> Dict[str, Any]:
         """
         Delete a file or directory on the HexStrike server.
 
+        Destructive action guarded against prompt injection (Issue #320):
+        requires HEXSTRIKE_ALLOW_FILE_DELETE=1 and confirm=True with a strict relative path.
+
         Args:
-            filename: Name of the file or directory to delete
+            filename: Relative name of the file or directory to delete
+            confirm: Must be True after explicit human confirmation
 
         Returns:
             File deletion results
         """
+        ok, err, norm_name = validate_file_delete(filename, confirm)
+        if not ok:
+            logger.warning(f"Blocked delete_file call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
-            "filename": filename
+            "filename": norm_name,
+            "confirm": confirm
         }
-        logger.info(f"🗑️  Deleting file: {filename}")
+        logger.info(f"🗑️  Deleting file: {sanitize_log_text(norm_name)}")
         result = hexstrike_client.safe_post("api/files/delete", data)
         if result.get("success"):
-            logger.info(f"✅ File deleted successfully: {filename}")
+            logger.info(f"✅ File deleted successfully: {sanitize_log_text(norm_name)}")
         else:
-            logger.error(f"❌ Failed to delete file: {filename}")
+            logger.error(f"❌ Failed to delete file: {sanitize_log_text(norm_name)}")
         return result
 
     @mcp.tool()
@@ -898,13 +950,13 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Directory listing results
         """
-        logger.info(f"📂 Listing files in directory: {directory}")
+        logger.info(f"📂 Listing files in directory: {sanitize_log_text(directory)}")
         result = hexstrike_client.safe_get("api/files/list", {"directory": directory})
         if result.get("success"):
             file_count = len(result.get("files", []))
-            logger.info(f"✅ Listed {file_count} files in {directory}")
+            logger.info(f"✅ Listed {file_count} files in {sanitize_log_text(directory)}")
         else:
-            logger.error(f"❌ Failed to list files in {directory}")
+            logger.error(f"❌ Failed to list files in {sanitize_log_text(directory)}")
         return result
 
     @mcp.tool()
@@ -953,16 +1005,20 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Package installation results
         """
+        ok, err, norm_pkg, norm_env = validate_python_package_install(package, env_name)
+        if not ok:
+            logger.warning(f"Blocked install_python_package call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
-            "package": package,
-            "env_name": env_name
+            "package": norm_pkg,
+            "env_name": norm_env
         }
-        logger.info(f"📦 Installing Python package: {package} in env {env_name}")
+        logger.info(f"📦 Installing Python package: {sanitize_log_text(norm_pkg)} in env {sanitize_log_text(norm_env)}")
         result = hexstrike_client.safe_post("api/python/install", data)
         if result.get("success"):
-            logger.info(f"✅ Package {package} installed successfully")
+            logger.info(f"✅ Package {sanitize_log_text(norm_pkg)} installed successfully")
         else:
-            logger.error(f"❌ Failed to install package {package}")
+            logger.error(f"❌ Failed to install package {sanitize_log_text(norm_pkg)}")
         return result
 
     @mcp.tool()
@@ -978,14 +1034,18 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Script execution results
         """
+        ok, err, norm_env, norm_file = validate_python_execution(script, env_name, filename)
+        if not ok:
+            logger.warning(f"Blocked execute_python_script call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
             "script": script,
-            "env_name": env_name
+            "env_name": norm_env
         }
-        if filename:
-            data["filename"] = filename
+        if norm_file:
+            data["filename"] = norm_file
 
-        logger.info(f"🐍 Executing Python script in env {env_name}")
+        logger.info(f"🐍 Executing Python script in env {sanitize_log_text(norm_env)}")
         result = hexstrike_client.safe_post("api/python/execute", data)
         if result.get("success"):
             logger.info(f"✅ Python script executed successfully")
@@ -1267,21 +1327,25 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Network enumeration results
         """
+        ok, err, clean = validate_netexec_args(target, protocol, username, password, hash_value, module, additional_args)
+        if not ok:
+            logger.warning(f"Blocked netexec_scan call: {err}")
+            return {"success": False, "error": err, "blocked": True}
         data = {
-            "target": target,
-            "protocol": protocol,
-            "username": username,
-            "password": password,
-            "hash": hash_value,
-            "module": module,
-            "additional_args": additional_args
+            "target": clean["target"],
+            "protocol": clean["protocol"],
+            "username": clean["username"],
+            "password": clean["password"],
+            "hash": clean["hash_value"],
+            "module": clean["module"],
+            "additional_args": clean["additional_args"]
         }
-        logger.info(f"🔍 Starting NetExec {protocol} scan: {target}")
+        logger.info(f"🔍 Starting NetExec {clean['protocol']} scan: {sanitize_log_text(clean['target'])}")
         result = hexstrike_client.safe_post("api/tools/netexec", data)
         if result.get("success"):
-            logger.info(f"✅ NetExec scan completed for {target}")
+            logger.info(f"✅ NetExec scan completed for {sanitize_log_text(clean['target'])}")
         else:
-            logger.error(f"❌ NetExec scan failed for {target}")
+            logger.error(f"❌ NetExec scan failed for {sanitize_log_text(clean['target'])}")
         return result
 
     @mcp.tool()
@@ -2060,6 +2124,11 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Exploit execution results
         """
+        if script_content:
+            ok, err, _, _ = validate_python_execution(script_content)
+            if not ok:
+                logger.warning(f"Blocked pwntools_exploit script_content: {err}")
+                return {"success": False, "error": err, "blocked": True}
         data = {
             "script_content": script_content,
             "target_binary": target_binary,
@@ -2180,6 +2249,11 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Symbolic execution and binary analysis results
         """
+        if script_content:
+            ok, err, _, _ = validate_python_execution(script_content)
+            if not ok:
+                logger.warning(f"Blocked angr_symbolic_execution script_content: {err}")
+                return {"success": False, "error": err, "blocked": True}
         data = {
             "binary": binary,
             "script_content": script_content,
@@ -3877,6 +3951,8 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Process status information including progress and runtime
         """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return {"success": False, "error": "Blocked invalid PID", "blocked": True}
         logger.info(f"🔍 Checking status of process {pid}")
         result = hexstrike_client.safe_get(f"api/processes/status/{pid}")
         if result.get("success"):
@@ -3896,6 +3972,8 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Success status of the termination operation
         """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return {"success": False, "error": "Blocked invalid PID", "blocked": True}
         logger.info(f"🛑 Terminating process {pid}")
         result = hexstrike_client.safe_post(f"api/processes/terminate/{pid}", {})
         if result.get("success"):
@@ -3915,6 +3993,8 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Success status of the pause operation
         """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return {"success": False, "error": "Blocked invalid PID", "blocked": True}
         logger.info(f"⏸️ Pausing process {pid}")
         result = hexstrike_client.safe_post(f"api/processes/pause/{pid}", {})
         if result.get("success"):
@@ -3934,6 +4014,8 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
         Returns:
             Success status of the resume operation
         """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return {"success": False, "error": "Blocked invalid PID", "blocked": True}
         logger.info(f"▶️ Resuming process {pid}")
         result = hexstrike_client.safe_post(f"api/processes/resume/{pid}", {})
         if result.get("success"):
@@ -3978,31 +4060,44 @@ def setup_mcp_server(hexstrike_client: HexStrikeClient) -> FastMCP:
             Command execution results with enhanced telemetry
         """
         try:
-            logger.info(f"⚡ Executing command: {command}")
-            result = hexstrike_client.execute_command(command, use_cache)
-            if "error" in result:
-                logger.error(f"❌ Command failed: {result['error']}")
+            ok, err = validate_execute_command(command)
+            if not ok:
+                logger.warning(f"Blocked execute_command call: {err}")
                 return {
                     "success": False,
-                    "error": result["error"],
+                    "blocked": True,
+                    "error": err,
                     "stdout": "",
-                    "stderr": f"Error executing command: {result['error']}"
+                    "stderr": err,
+                }
+            logger.info(f"⚡ Executing command: {sanitize_log_text(command)}")
+            result = hexstrike_client.execute_command(command, use_cache)
+            if "error" in result:
+                logger.error(f"❌ Command failed: {sanitize_log_text(result['error'])}")
+                return {
+                    "success": False,
+                    "error": "Command execution failed",
+                    "stdout": "",
+                    "stderr": "Command execution failed"
                 }
 
             if result.get("success"):
                 execution_time = result.get("execution_time", 0)
-                logger.info(f"✅ Command completed successfully in {execution_time:.2f}s")
+                if isinstance(execution_time, (int, float)):
+                    logger.info(f"✅ Command completed successfully in {execution_time:.2f}s")
+                else:
+                    logger.info("✅ Command completed successfully")
             else:
                 logger.warning(f"⚠️  Command completed with errors")
 
             return result
         except Exception as e:
-            logger.error(f"💥 Error executing command '{command}': {str(e)}")
+            logger.error(f"💥 Error executing command: {sanitize_log_text(e)}")
             return {
                 "success": False,
-                "error": str(e),
+                "error": "Command execution error",
                 "stdout": "",
-                "stderr": f"Error executing command: {str(e)}"
+                "stderr": "Command execution error"
             }
 
     # ============================================================================
@@ -5434,7 +5529,7 @@ def main():
 
     # MCP compatibility: No banner output to avoid JSON parsing issues
     logger.info(f"🚀 Starting HexStrike AI MCP Client v6.0")
-    logger.info(f"🔗 Connecting to: {args.server}")
+    logger.info(f"🔗 Connecting to: {sanitize_log_text(args.server)}")
 
     try:
         # Initialize the HexStrike AI client
@@ -5443,11 +5538,11 @@ def main():
         # Check server health and log the result
         health = hexstrike_client.check_health()
         if "error" in health:
-            logger.warning(f"⚠️  Unable to connect to HexStrike AI API server at {args.server}: {health['error']}")
+            logger.warning(f"⚠️  Unable to connect to HexStrike AI API server at {sanitize_log_text(args.server)}: {sanitize_log_text(health['error'])}")
             logger.warning("🚀 MCP server will start, but tool execution may fail")
         else:
-            logger.info(f"🎯 Successfully connected to HexStrike AI API server at {args.server}")
-            logger.info(f"🏥 Server health status: {health['status']}")
+            logger.info(f"🎯 Successfully connected to HexStrike AI API server at {sanitize_log_text(args.server)}")
+            logger.info(f"🏥 Server health status: {health.get('status', 'unknown')}")
             logger.info(f"📊 Version: {health.get('version', 'unknown')}")
             if not health.get("all_essential_tools_available", False):
                 logger.warning("⚠️  Not all essential tools are available on the HexStrike server")
@@ -5461,9 +5556,7 @@ def main():
         logger.info("🤖 Ready to serve AI agents with enhanced cybersecurity capabilities")
         mcp.run()
     except Exception as e:
-        logger.error(f"💥 Error starting MCP server: {str(e)}")
-        import traceback
-        logger.error(traceback.format_exc())
+        logger.error(f"💥 Error starting MCP server: {sanitize_log_text(e)}")
         sys.exit(1)
 
 if __name__ == "__main__":
